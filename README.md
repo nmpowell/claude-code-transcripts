@@ -5,7 +5,7 @@
 [![Tests](https://github.com/simonw/claude-code-transcripts/workflows/Test/badge.svg)](https://github.com/simonw/claude-code-transcripts/actions?query=workflow%3ATest)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](https://github.com/simonw/claude-code-transcripts/blob/main/LICENSE)
 
-Convert Claude Code session files (JSON or JSONL) to clean, mobile-friendly HTML pages with pagination.
+Convert Claude Code session files (JSON or JSONL) to clean, mobile-friendly HTML pages with pagination, or plain Markdown files.
 
 [Example transcript](https://static.simonwillison.net/static/2025/claude-code-microjs/index.html) produced using this tool.
 
@@ -47,14 +47,17 @@ All commands support these options:
 
 - `-o, --output DIRECTORY` - output directory (default: writes to temp dir and opens browser)
 - `-a, --output-auto` - auto-name output subdirectory based on session ID or filename
+- `-f, --format FORMAT` - output format: `html` (default) or `md`/`markdown`
 - `--repo OWNER/NAME` - GitHub repo for commit links (auto-detected if not specified). For `web` command, also filters the session list.
 - `--open` - open the generated `index.html` in your default browser (default if no `-o` specified)
-- `--gist` - upload the generated HTML files to a GitHub Gist and output a preview URL
+- `--gist` - upload the generated HTML files to a GitHub Gist and output a preview URL (HTML format only)
 - `--json` - include the original session file in the output directory
 
-The generated output includes:
+For HTML format (default), the generated output includes:
 - `index.html` - an index page with a timeline of prompts and commits
 - `page-001.html`, `page-002.html`, etc. - paginated transcript pages
+
+For Markdown format (`--format md`), a single `.md` file is generated per session containing the full transcript.
 
 ### Local sessions
 
@@ -169,6 +172,23 @@ This works with both JSONL files in the `~/.claude/projects/` folder and JSON se
 
 The `json` command can take a URL to a JSON or JSONL file as an alternative to a path on disk.
 
+### Markdown output
+
+Use `--format md` (or `-f markdown`) to generate Markdown instead of HTML:
+
+```bash
+# Convert a session to Markdown
+claude-code-transcripts json session.json -o ./output -f md
+
+# Convert from local sessions
+claude-code-transcripts local -f md -o ./transcripts
+
+# Convert from web sessions
+claude-code-transcripts web SESSION_ID -f markdown -o ./output
+```
+
+The Markdown output is a single file containing the full transcript, with tool usage displayed in blockquotes and code blocks for readability.
+
 ### Converting all sessions
 
 Convert all your local Claude Code sessions to a browsable HTML archive:
@@ -178,14 +198,15 @@ claude-code-transcripts all
 ```
 
 This creates a directory structure with:
-- A master index listing all projects
-- Per-project pages listing sessions
+- A master `index.html` (or `index.md`) listing all projects
+- Per-project index pages listing sessions
 - Individual session transcripts
 
 Options:
 
 - `-s, --source DIRECTORY` - source directory (default: `~/.claude/projects`)
 - `-o, --output DIRECTORY` - output directory (default: `./claude-archive`)
+- `-f, --format FORMAT` - output format: `html` (default) or `md`/`markdown`
 - `--include-agents` - include agent session files (excluded by default)
 - `--dry-run` - show what would be converted without creating files
 - `--open` - open the generated archive in your default browser
@@ -205,6 +226,9 @@ claude-code-transcripts all -o ./my-archive
 
 # Include agent sessions
 claude-code-transcripts all --include-agents
+
+# Convert all sessions to Markdown
+claude-code-transcripts all -f md -o ./markdown-archive
 ```
 
 ## Development

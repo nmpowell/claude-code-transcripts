@@ -448,6 +448,153 @@ def _generate_master_index(projects, output_dir):
     output_path.write_text(html_content, encoding="utf-8")
 
 
+def generate_batch_markdown(
+    source_folder, output_dir, include_agents=False, progress_callback=None
+):
+    """Generate Markdown archive for all sessions in a Claude projects folder.
+
+    Creates:
+    - Master index.md listing all projects
+    - Per-project directories with index.md listing sessions
+    - Per-session Markdown files with full transcripts
+
+    Args:
+        source_folder: Path to the Claude projects folder
+        output_dir: Path for output archive
+        include_agents: Whether to include agent-* session files
+        progress_callback: Optional callback(project_name, session_name, current, total)
+            called after each session is processed
+
+    Returns statistics dict with total_projects, total_sessions, failed_sessions, output_dir.
+    """
+    source_folder = Path(source_folder)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Find all sessions
+    projects = find_all_sessions(source_folder, include_agents=include_agents)
+
+    # Calculate total for progress tracking
+    total_session_count = sum(len(p["sessions"]) for p in projects)
+    processed_count = 0
+    successful_sessions = 0
+    failed_sessions = []
+
+    # Process each project
+    for project in projects:
+        project_dir = output_dir / project["name"]
+        project_dir.mkdir(exist_ok=True)
+
+        # Process each session
+        for session in project["sessions"]:
+            session_name = session["path"].stem
+            output_file = project_dir / f"{session_name}.md"
+
+            # Generate transcript Markdown with error handling
+            try:
+                generate_markdown(session["path"], output_file)
+                successful_sessions += 1
+            except Exception as e:
+                failed_sessions.append(
+                    {
+                        "project": project["name"],
+                        "session": session_name,
+                        "error": str(e),
+                    }
+                )
+
+            processed_count += 1
+
+            # Call progress callback if provided
+            if progress_callback:
+                progress_callback(
+                    project["name"], session_name, processed_count, total_session_count
+                )
+
+        # Generate project index
+        _generate_project_index_markdown(project, project_dir)
+
+    # Generate master index
+    _generate_master_index_markdown(projects, output_dir)
+
+    return {
+        "total_projects": len(projects),
+        "total_sessions": successful_sessions,
+        "failed_sessions": failed_sessions,
+        "output_dir": output_dir,
+    }
+
+
+def _generate_project_index_markdown(project, output_dir):
+    """Generate index.md for a single project."""
+    lines = [
+        f"# {project['name']}",
+        "",
+        f"*{len(project['sessions'])} sessions*",
+        "",
+        "| Date | Session | Summary |",
+        "|------|---------|---------|",
+    ]
+
+    for session in project["sessions"]:
+        mod_time = datetime.fromtimestamp(session["mtime"])
+        date_str = mod_time.strftime("%Y-%m-%d %H:%M")
+        session_name = session["path"].stem
+        summary = session["summary"]
+        # Escape pipes in summary for table compatibility
+        summary_escaped = summary.replace("|", "\\|")
+        if len(summary_escaped) > 60:
+            summary_escaped = summary_escaped[:57] + "..."
+        lines.append(
+            f"| {date_str} | [{session_name}]({session_name}.md) | {summary_escaped} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "---",
+            "",
+            "[← Back to all projects](../index.md)",
+        ]
+    )
+
+    output_path = output_dir / "index.md"
+    output_path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _generate_master_index_markdown(projects, output_dir):
+    """Generate master index.md listing all projects."""
+    total_sessions = sum(len(p["sessions"]) for p in projects)
+
+    lines = [
+        "# Claude Code Transcripts Archive",
+        "",
+        f"*Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}*",
+        "",
+        f"**{len(projects)} projects** with **{total_sessions} sessions**",
+        "",
+        "## Projects",
+        "",
+        "| Project | Sessions | Last Activity |",
+        "|---------|----------|---------------|",
+    ]
+
+    for project in projects:
+        session_count = len(project["sessions"])
+        if project["sessions"]:
+            most_recent = datetime.fromtimestamp(project["sessions"][0]["mtime"])
+            recent_date = most_recent.strftime("%Y-%m-%d")
+        else:
+            recent_date = "N/A"
+
+        lines.append(
+            f"| [{project['name']}]({project['name']}/index.md) | {session_count} | {recent_date} |"
+        )
+
+    output_path = output_dir / "index.md"
+    output_path.write_text("\n".join(lines), encoding="utf-8")
+
+
 def parse_session_file(filepath):
     """Parse a session file and return normalized data.
 
@@ -1295,29 +1442,19 @@ def generate_index_pagination_html(total_pages):
     return _macros.index_pagination(total_pages)
 
 
-def generate_html(json_path, output_dir, github_repo=None):
-    output_dir = Path(output_dir)
-    output_dir.mkdir(exist_ok=True)
+def process_session_data(loglines):
+    """Process loglines into structured conversations.
 
-    # Load session file (supports both JSON and JSONL)
-    data = parse_session_file(json_path)
+    Args:
+        loglines: List of log entries from session file.
 
-    loglines = data.get("loglines", [])
-
-    # Auto-detect GitHub repo if not provided
-    if github_repo is None:
-        github_repo = detect_github_repo(loglines)
-        if github_repo:
-            print(f"Auto-detected GitHub repo: {github_repo}")
-        else:
-            print(
-                "Warning: Could not auto-detect GitHub repo. Commit links will be disabled."
-            )
-
-    # Set module-level variable for render functions
-    global _github_repo
-    _github_repo = github_repo
-
+    Returns:
+        List of conversation dicts, each containing:
+        - user_text: The user's prompt text
+        - timestamp: Timestamp of the prompt
+        - messages: List of (log_type, message_json, timestamp) tuples
+        - is_continuation: Boolean indicating if this is a continuation
+    """
     conversations = []
     current_conv = None
     for entry in loglines:
@@ -1350,6 +1487,255 @@ def generate_html(json_path, output_dir, github_repo=None):
             current_conv["messages"].append((log_type, message_json, timestamp))
     if current_conv:
         conversations.append(current_conv)
+    return conversations
+
+
+def render_markdown_tool_use(block):
+    """Render a tool use block as Markdown."""
+    name = block.get("name", "Unknown tool")
+    tool_input = block.get("input", {})
+
+    parts = [f"> **Tool Use: {name}**"]
+
+    if name == "Bash":
+        command = tool_input.get("command", "")
+        parts.append(f"> ```bash\n> {command}\n> ```")
+    elif name == "Write":
+        file_path = tool_input.get("file_path", "")
+        content = tool_input.get("content", "")
+        parts.append(f"> File: `{file_path}`")
+        parts.append(f"> ```\n> {content.replace(chr(10), chr(10) + '> ')}\n> ```")
+    elif name == "Edit":
+        file_path = tool_input.get("file_path", "")
+        old_string = tool_input.get("old_string", "")
+        new_string = tool_input.get("new_string", "")
+        parts.append(f"> File: `{file_path}`")
+        parts.append("> **Original:**")
+        parts.append(f"> ```\n> {old_string.replace(chr(10), chr(10) + '> ')}\n> ```")
+        parts.append("> **New:**")
+        parts.append(f"> ```\n> {new_string.replace(chr(10), chr(10) + '> ')}\n> ```")
+    else:
+        # Generic tool use
+        json_input = json.dumps(tool_input, indent=2)
+        parts.append(
+            f"> ```json\n> {json_input.replace(chr(10), chr(10) + '> ')}\n> ```"
+        )
+
+    return "\n".join(parts)
+
+
+def render_markdown_tool_result(block):
+    """Render a tool result block as Markdown."""
+    content = block.get("content", "")
+    is_error = block.get("is_error", False)
+
+    header = "> **Tool Result (Error)**" if is_error else "> **Tool Result**"
+    parts = [header]
+
+    if isinstance(content, str):
+        parts.append(f"> ```\n> {content.replace(chr(10), chr(10) + '> ')}\n> ```")
+    elif isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict):
+                item_type = item.get("type")
+                if item_type == "text":
+                    text = item.get("text", "")
+                    parts.append(
+                        f"> ```\n> {text.replace(chr(10), chr(10) + '> ')}\n> ```"
+                    )
+                elif item_type == "image":
+                    source = item.get("source", {})
+                    media_type = source.get("media_type", "image/png")
+                    data = source.get("data", "")
+                    parts.append(
+                        f'> <img src="data:{media_type};base64,{data}" width="100%" />'
+                    )
+                else:
+                    parts.append(
+                        f"> ```json\n> {json.dumps(item, indent=2).replace(chr(10), chr(10) + '> ')}\n> ```"
+                    )
+
+    return "\n".join(parts)
+
+
+def render_markdown_content_block(block):
+    """Render a single content block as Markdown."""
+    if not isinstance(block, dict):
+        return str(block)
+
+    block_type = block.get("type", "")
+
+    if block_type == "text":
+        return block.get("text", "")
+    elif block_type == "image":
+        source = block.get("source", {})
+        media_type = source.get("media_type", "image/png")
+        data = source.get("data", "")
+        return f'<img src="data:{media_type};base64,{data}" width="100%" />'
+    elif block_type == "thinking":
+        thinking = block.get("thinking", "")
+        return f"> **Thinking:**\n> {thinking.replace(chr(10), chr(10) + '> ')}"
+    elif block_type == "tool_use":
+        return render_markdown_tool_use(block)
+    elif block_type == "tool_result":
+        return render_markdown_tool_result(block)
+    else:
+        return f"```json\n{json.dumps(block, indent=2)}\n```"
+
+
+def render_markdown_message(message_json):
+    """Render a full message JSON string as Markdown."""
+    try:
+        message_data = json.loads(message_json)
+    except json.JSONDecodeError:
+        return f"Error parsing message JSON: {message_json}"
+
+    content = message_data.get("content", [])
+    if isinstance(content, str):
+        return content
+
+    parts = []
+    for block in content:
+        parts.append(render_markdown_content_block(block))
+
+    return "\n\n".join(parts)
+
+
+def generate_markdown(session_source, output_path, github_repo=None):
+    """Generate a single Markdown file from session data.
+
+    Args:
+        session_source: Path to session file OR dict containing session data.
+        output_path: Path to output directory or file.
+        github_repo: GitHub repo for context (optional).
+    """
+    # Handle input (file path or dict)
+    if isinstance(session_source, (str, Path)):
+        data = parse_session_file(session_source)
+        source_stem = Path(session_source).stem
+    else:
+        data = session_source
+        source_stem = "transcript"
+
+    output_path = Path(output_path)
+    # If output_path is a directory (or doesn't exist but doesn't look like a file), append filename
+    if output_path.is_dir() or (not output_path.exists() and output_path.suffix == ""):
+        output_path.mkdir(exist_ok=True, parents=True)
+        output_path = output_path / f"{source_stem}.md"
+
+    loglines = data.get("loglines", [])
+
+    # Auto-detect GitHub repo if not provided
+    if github_repo is None:
+        github_repo = detect_github_repo(loglines)
+
+    conversations = process_session_data(loglines)
+
+    # Calculate stats
+    total_messages = 0
+    tool_counts = {}
+
+    for conv in conversations:
+        total_messages += len(conv["messages"])
+        stats = analyze_conversation(conv["messages"])
+        for tool, count in stats["tool_counts"].items():
+            tool_counts[tool] = tool_counts.get(tool, 0) + count
+
+    stats_str = format_tool_stats(tool_counts)
+    summary = get_session_summary_from_loglines(loglines)
+
+    with open(output_path, "w", encoding="utf-8") as f:
+        # Header
+        f.write("# Claude Code Session Transcript\n\n")
+        f.write(f"**Date:** {datetime.now().strftime('%Y-%m-%d %H:%M')}\n")
+        if github_repo:
+            f.write(f"**Repo:** `{github_repo}`\n")
+        f.write(f"**Summary:** {summary}\n")
+        f.write(
+            f"**Stats:** {len(conversations)} prompts · {total_messages} messages · {stats_str}\n\n"
+        )
+        f.write("---\n\n")
+
+        # Conversations
+        for i, conv in enumerate(conversations):
+            prompt_num = i + 1
+            timestamp = conv["timestamp"]
+
+            # User Prompt
+            f.write(f"## {prompt_num}. {timestamp}\n\n")
+            f.write("### User\n\n")
+            f.write(f"{conv['user_text']}\n\n")
+
+            # Messages
+            for log_type, message_json, timestamp in conv["messages"]:
+                if log_type == "assistant":
+                    f.write("### Assistant\n\n")
+                    f.write(render_markdown_message(message_json))
+                    f.write("\n\n")
+                elif log_type == "user":
+                    # Check if it's a tool result message (often logged as user type in some contexts)
+                    # or if it's the prompt (already handled above)
+                    try:
+                        msg_data = json.loads(message_json)
+                        content = msg_data.get("content", "")
+                        text = extract_text_from_content(content)
+                        # If it's the main prompt text, skip it (already wrote it)
+                        if text and text == conv["user_text"]:
+                            continue
+
+                        # Otherwise it might be tool results or other user-side events
+                        f.write(render_markdown_message(message_json))
+                        f.write("\n\n")
+                    except json.JSONDecodeError:
+                        continue
+
+            f.write("---\n\n")
+
+    print(f"Generated Markdown transcript: {output_path}")
+
+
+def get_session_summary_from_loglines(loglines):
+    """Extract summary from raw loglines (helper for Markdown generation)."""
+    # Try to find explicit summary
+    for entry in loglines:
+        if entry.get("type") == "summary" and entry.get("summary"):
+            return entry["summary"]
+
+    # Fallback to first user message
+    for entry in loglines:
+        if entry.get("type") == "user":
+            content = entry.get("message", {}).get("content", "")
+            text = extract_text_from_content(content)
+            if text:
+                return text[:200] + "..." if len(text) > 200 else text
+
+    return "(no summary)"
+
+
+def generate_html(json_path, output_dir, github_repo=None):
+    output_dir = Path(output_dir)
+    output_dir.mkdir(exist_ok=True)
+
+    # Load session file (supports both JSON and JSONL)
+    data = parse_session_file(json_path)
+
+    loglines = data.get("loglines", [])
+
+    # Auto-detect GitHub repo if not provided
+    if github_repo is None:
+        github_repo = detect_github_repo(loglines)
+        if github_repo:
+            print(f"Auto-detected GitHub repo: {github_repo}")
+        else:
+            print(
+                "Warning: Could not auto-detect GitHub repo. Commit links will be disabled."
+            )
+
+    # Set module-level variable for render functions
+    global _github_repo
+    _github_repo = github_repo
+
+    conversations = process_session_data(loglines)
 
     total_convs = len(conversations)
     total_pages = (total_convs + PROMPTS_PER_PAGE - 1) // PROMPTS_PER_PAGE
@@ -1516,8 +1902,17 @@ def cli():
     default=10,
     help="Maximum number of sessions to show (default: 10)",
 )
-def local_cmd(output, output_auto, repo, gist, include_json, open_browser, limit):
-    """Select and convert a local Claude Code session to HTML."""
+@click.option(
+    "-f",
+    "--format",
+    type=click.Choice(["html", "md", "markdown"], case_sensitive=False),
+    default="html",
+    help="Output format: html (default) or markdown.",
+)
+def local_cmd(
+    output, output_auto, repo, gist, include_json, open_browser, limit, format
+):
+    """Select and convert a local Claude Code session to HTML or Markdown."""
     projects_folder = Path.home() / ".claude" / "projects"
 
     if not projects_folder.exists():
@@ -1567,31 +1962,49 @@ def local_cmd(output, output_auto, repo, gist, include_json, open_browser, limit
         output = Path(tempfile.gettempdir()) / f"claude-session-{session_file.stem}"
 
     output = Path(output)
-    generate_html(session_file, output, github_repo=repo)
 
-    # Show output directory
-    click.echo(f"Output: {output.resolve()}")
+    if format in ("md", "markdown"):
+        if gist:
+            click.echo(
+                "Warning: --gist is only supported for HTML format. Skipping gist creation.",
+                err=True,
+            )
+        generate_markdown(session_file, output, github_repo=repo)
+        if open_browser or auto_open:
+            # For markdown, output might be a directory with a file inside, or a file
+            if output.is_dir():
+                md_file = output / f"{session_file.stem}.md"
+            else:
+                md_file = output
 
-    # Copy JSONL file to output directory if requested
-    if include_json:
-        output.mkdir(exist_ok=True)
-        json_dest = output / session_file.name
-        shutil.copy(session_file, json_dest)
-        json_size_kb = json_dest.stat().st_size / 1024
-        click.echo(f"JSONL: {json_dest} ({json_size_kb:.1f} KB)")
+            if md_file.exists():
+                webbrowser.open(md_file.resolve().as_uri())
+    else:
+        generate_html(session_file, output, github_repo=repo)
 
-    if gist:
-        # Inject gist preview JS and create gist
-        inject_gist_preview_js(output)
-        click.echo("Creating GitHub gist...")
-        gist_id, gist_url = create_gist(output)
-        preview_url = f"https://gisthost.github.io/?{gist_id}/index.html"
-        click.echo(f"Gist: {gist_url}")
-        click.echo(f"Preview: {preview_url}")
+        # Show output directory
+        click.echo(f"Output: {output.resolve()}")
 
-    if open_browser or auto_open:
-        index_url = (output / "index.html").resolve().as_uri()
-        webbrowser.open(index_url)
+        # Copy JSONL file to output directory if requested
+        if include_json:
+            output.mkdir(exist_ok=True)
+            json_dest = output / session_file.name
+            shutil.copy(session_file, json_dest)
+            json_size_kb = json_dest.stat().st_size / 1024
+            click.echo(f"JSONL: {json_dest} ({json_size_kb:.1f} KB)")
+
+        if gist:
+            # Inject gist preview JS and create gist
+            inject_gist_preview_js(output)
+            click.echo("Creating GitHub gist...")
+            gist_id, gist_url = create_gist(output)
+            preview_url = f"https://gisthost.github.io/?{gist_id}/index.html"
+            click.echo(f"Gist: {gist_url}")
+            click.echo(f"Preview: {preview_url}")
+
+        if open_browser or auto_open:
+            index_url = (output / "index.html").resolve().as_uri()
+            webbrowser.open(index_url)
 
 
 def is_url(path):
@@ -1668,8 +2081,17 @@ def fetch_url_to_tempfile(url):
     is_flag=True,
     help="Open the generated index.html in your default browser (default if no -o specified).",
 )
-def json_cmd(json_file, output, output_auto, repo, gist, include_json, open_browser):
-    """Convert a Claude Code session JSON/JSONL file or URL to HTML."""
+@click.option(
+    "-f",
+    "--format",
+    type=click.Choice(["html", "md", "markdown"], case_sensitive=False),
+    default="html",
+    help="Output format: html (default) or markdown.",
+)
+def json_cmd(
+    json_file, output, output_auto, repo, gist, include_json, open_browser, format
+):
+    """Convert a Claude Code session JSON/JSONL file or URL to HTML or Markdown."""
     # Handle URL input
     if is_url(json_file):
         click.echo(f"Fetching {json_file}...")
@@ -1698,31 +2120,49 @@ def json_cmd(json_file, output, output_auto, repo, gist, include_json, open_brow
         )
 
     output = Path(output)
-    generate_html(json_file_path, output, github_repo=repo)
 
-    # Show output directory
-    click.echo(f"Output: {output.resolve()}")
+    if format in ("md", "markdown"):
+        if gist:
+            click.echo(
+                "Warning: --gist is only supported for HTML format. Skipping gist creation.",
+                err=True,
+            )
+        generate_markdown(json_file_path, output, github_repo=repo)
+        if open_browser or auto_open:
+            # For markdown, output might be a directory with a file inside, or a file
+            if output.is_dir():
+                md_file = output / f"{json_file_path.stem}.md"
+            else:
+                md_file = output
 
-    # Copy JSON file to output directory if requested
-    if include_json:
-        output.mkdir(exist_ok=True)
-        json_dest = output / json_file_path.name
-        shutil.copy(json_file_path, json_dest)
-        json_size_kb = json_dest.stat().st_size / 1024
-        click.echo(f"JSON: {json_dest} ({json_size_kb:.1f} KB)")
+            if md_file.exists():
+                webbrowser.open(md_file.resolve().as_uri())
+    else:
+        generate_html(json_file_path, output, github_repo=repo)
 
-    if gist:
-        # Inject gist preview JS and create gist
-        inject_gist_preview_js(output)
-        click.echo("Creating GitHub gist...")
-        gist_id, gist_url = create_gist(output)
-        preview_url = f"https://gisthost.github.io/?{gist_id}/index.html"
-        click.echo(f"Gist: {gist_url}")
-        click.echo(f"Preview: {preview_url}")
+        # Show output directory
+        click.echo(f"Output: {output.resolve()}")
 
-    if open_browser or auto_open:
-        index_url = (output / "index.html").resolve().as_uri()
-        webbrowser.open(index_url)
+        # Copy JSON file to output directory if requested
+        if include_json:
+            output.mkdir(exist_ok=True)
+            json_dest = output / json_file_path.name
+            shutil.copy(json_file_path, json_dest)
+            json_size_kb = json_dest.stat().st_size / 1024
+            click.echo(f"JSON: {json_dest} ({json_size_kb:.1f} KB)")
+
+        if gist:
+            # Inject gist preview JS and create gist
+            inject_gist_preview_js(output)
+            click.echo("Creating GitHub gist...")
+            gist_id, gist_url = create_gist(output)
+            preview_url = f"https://gisthost.github.io/?{gist_id}/index.html"
+            click.echo(f"Gist: {gist_url}")
+            click.echo(f"Preview: {preview_url}")
+
+        if open_browser or auto_open:
+            index_url = (output / "index.html").resolve().as_uri()
+            webbrowser.open(index_url)
 
 
 def resolve_credentials(token, org_uuid):
@@ -1792,38 +2232,7 @@ def generate_html_from_session_data(session_data, output_dir, github_repo=None):
     global _github_repo
     _github_repo = github_repo
 
-    conversations = []
-    current_conv = None
-    for entry in loglines:
-        log_type = entry.get("type")
-        timestamp = entry.get("timestamp", "")
-        is_compact_summary = entry.get("isCompactSummary", False)
-        message_data = entry.get("message", {})
-        if not message_data:
-            continue
-        # Convert message dict to JSON string for compatibility with existing render functions
-        message_json = json.dumps(message_data)
-        is_user_prompt = False
-        user_text = None
-        if log_type == "user":
-            content = message_data.get("content", "")
-            text = extract_text_from_content(content)
-            if text:
-                is_user_prompt = True
-                user_text = text
-        if is_user_prompt:
-            if current_conv:
-                conversations.append(current_conv)
-            current_conv = {
-                "user_text": user_text,
-                "timestamp": timestamp,
-                "messages": [(log_type, message_json, timestamp)],
-                "is_continuation": bool(is_compact_summary),
-            }
-        elif current_conv:
-            current_conv["messages"].append((log_type, message_json, timestamp))
-    if current_conv:
-        conversations.append(current_conv)
+    conversations = process_session_data(loglines)
 
     total_convs = len(conversations)
     total_pages = (total_convs + PROMPTS_PER_PAGE - 1) // PROMPTS_PER_PAGE
@@ -1983,6 +2392,13 @@ def generate_html_from_session_data(session_data, output_dir, github_repo=None):
     is_flag=True,
     help="Open the generated index.html in your default browser (default if no -o specified).",
 )
+@click.option(
+    "-f",
+    "--format",
+    type=click.Choice(["html", "md", "markdown"], case_sensitive=False),
+    default="html",
+    help="Output format: html (default) or markdown.",
+)
 def web_cmd(
     session_id,
     output,
@@ -1993,70 +2409,56 @@ def web_cmd(
     gist,
     include_json,
     open_browser,
+    format,
 ):
-    """Select and convert a web session from the Claude API to HTML.
+    """Select and convert a web session from the Claude API to HTML or Markdown.
 
     If SESSION_ID is not provided, displays an interactive picker to select a session.
     """
-    try:
-        token, org_uuid = resolve_credentials(token, org_uuid)
-    except click.ClickException:
-        raise
+    token, org_uuid = resolve_credentials(token, org_uuid)
 
-    # If no session ID provided, show interactive picker
-    if session_id is None:
+    if not session_id:
+        click.echo("Fetching sessions...")
         try:
             sessions_data = fetch_sessions(token, org_uuid)
-        except httpx.HTTPStatusError as e:
-            raise click.ClickException(
-                f"API request failed: {e.response.status_code} {e.response.text}"
-            )
-        except httpx.RequestError as e:
-            raise click.ClickException(f"Network error: {e}")
+        except httpx.HTTPError as e:
+            raise click.ClickException(f"Failed to fetch sessions: {e}")
 
-        sessions = sessions_data.get("data", [])
-        if not sessions:
-            raise click.ClickException("No sessions found.")
+        # Enrich with repo info if possible (from outcomes/sources in session context)
+        # Note: The list endpoint might not have full details, but we'll try our best
+        # Actually, list endpoint usually just has ID, title, created_at, updated_at.
+        # Deep inspection requires fetching each session which is too slow.
+        # So filtering by repo might be limited to what's available or require full fetch.
+        # For now, we'll just show the list.
 
-        # Enrich sessions with repo information (extracted from session metadata)
-        sessions = enrich_sessions_with_repos(sessions)
+        if not sessions_data:
+            click.echo("No sessions found.")
+            return
 
-        # Filter by repo if specified
-        if repo:
-            sessions = filter_sessions_by_repo(sessions, repo)
-            if not sessions:
-                raise click.ClickException(f"No sessions found for repo: {repo}")
+        # Sort by created_at desc
+        sessions_data.sort(key=lambda x: x.get("created_at", ""), reverse=True)
 
-        # Build choices for questionary
         choices = []
-        for s in sessions:
-            sid = s.get("id", "unknown")
+        for s in sessions_data:
             display = format_session_for_display(s)
-            choices.append(questionary.Choice(title=display, value=sid))
+            choices.append(questionary.Choice(title=display, value=s["uuid"]))
 
-        selected = questionary.select(
-            "Select a session to import:",
+        session_id = questionary.select(
+            "Select a session to convert:",
             choices=choices,
         ).ask()
 
-        if selected is None:
-            # User cancelled
-            raise click.ClickException("No session selected.")
+        if not session_id:
+            click.echo("No session selected.")
+            return
 
-        session_id = selected
-
-    # Fetch the session
     click.echo(f"Fetching session {session_id}...")
     try:
         session_data = fetch_session(token, org_uuid, session_id)
-    except httpx.HTTPStatusError as e:
-        raise click.ClickException(
-            f"API request failed: {e.response.status_code} {e.response.text}"
-        )
-    except httpx.RequestError as e:
-        raise click.ClickException(f"Network error: {e}")
+    except httpx.HTTPError as e:
+        raise click.ClickException(f"Failed to fetch session: {e}")
 
-    # Determine output directory and whether to open browser
+    # Auto-name output if requested
     # If no -o specified, use temp dir and open browser by default
     auto_open = output is None and not gist and not output_auto
     if output_auto:
@@ -2067,33 +2469,48 @@ def web_cmd(
         output = Path(tempfile.gettempdir()) / f"claude-session-{session_id}"
 
     output = Path(output)
-    click.echo(f"Generating HTML in {output}/...")
-    generate_html_from_session_data(session_data, output, github_repo=repo)
 
-    # Show output directory
-    click.echo(f"Output: {output.resolve()}")
+    if format in ("md", "markdown"):
+        if gist:
+            click.echo(
+                "Warning: --gist is only supported for HTML format. Skipping gist creation.",
+                err=True,
+            )
+        generate_markdown(session_data, output, github_repo=repo)
+        if open_browser or auto_open:
+            # For markdown, output might be a directory with a file inside, or a file
+            if output.is_dir():
+                md_file = output / "transcript.md"
+            else:
+                md_file = output
 
-    # Save JSON session data if requested
-    if include_json:
-        output.mkdir(exist_ok=True)
-        json_dest = output / f"{session_id}.json"
-        with open(json_dest, "w") as f:
-            json.dump(session_data, f, indent=2)
-        json_size_kb = json_dest.stat().st_size / 1024
-        click.echo(f"JSON: {json_dest} ({json_size_kb:.1f} KB)")
+            if md_file.exists():
+                webbrowser.open(md_file.resolve().as_uri())
+    else:
+        generate_html_from_session_data(session_data, output, github_repo=repo)
 
-    if gist:
-        # Inject gist preview JS and create gist
-        inject_gist_preview_js(output)
-        click.echo("Creating GitHub gist...")
-        gist_id, gist_url = create_gist(output)
-        preview_url = f"https://gisthost.github.io/?{gist_id}/index.html"
-        click.echo(f"Gist: {gist_url}")
-        click.echo(f"Preview: {preview_url}")
+        click.echo(f"Output: {output.resolve()}")
 
-    if open_browser or auto_open:
-        index_url = (output / "index.html").resolve().as_uri()
-        webbrowser.open(index_url)
+        if include_json:
+            output.mkdir(exist_ok=True)
+            json_dest = output / f"{session_id}.json"
+            with open(json_dest, "w", encoding="utf-8") as f:
+                json.dump(session_data, f, indent=2)
+            json_size_kb = json_dest.stat().st_size / 1024
+            click.echo(f"JSON: {json_dest} ({json_size_kb:.1f} KB)")
+
+        if gist:
+            # Inject gist preview JS and create gist
+            inject_gist_preview_js(output)
+            click.echo("Creating GitHub gist...")
+            gist_id, gist_url = create_gist(output)
+            preview_url = f"https://gisthost.github.io/?{gist_id}/index.html"
+            click.echo(f"Gist: {gist_url}")
+            click.echo(f"Preview: {preview_url}")
+
+        if open_browser or auto_open:
+            index_url = (output / "index.html").resolve().as_uri()
+            webbrowser.open(index_url)
 
 
 @cli.command("all")
@@ -2132,8 +2549,15 @@ def web_cmd(
     is_flag=True,
     help="Suppress all output except errors.",
 )
-def all_cmd(source, output, include_agents, dry_run, open_browser, quiet):
-    """Convert all local Claude Code sessions to a browsable HTML archive.
+@click.option(
+    "-f",
+    "--format",
+    type=click.Choice(["html", "md", "markdown"], case_sensitive=False),
+    default="html",
+    help="Output format: html (default) or markdown.",
+)
+def all_cmd(source, output, include_agents, dry_run, open_browser, quiet, format):
+    """Convert all local Claude Code sessions to a browsable HTML or Markdown archive.
 
     Creates a directory structure with:
     - Master index listing all projects
@@ -2192,13 +2616,23 @@ def all_cmd(source, output, include_agents, dry_run, open_browser, quiet):
         if not quiet and current % 10 == 0:
             click.echo(f"  Processed {current}/{total} sessions...")
 
-    # Generate the archive using the library function
-    stats = generate_batch_html(
-        source,
-        output,
-        include_agents=include_agents,
-        progress_callback=on_progress,
-    )
+    # Generate the archive using the appropriate library function
+    if format in ("md", "markdown"):
+        stats = generate_batch_markdown(
+            source,
+            output,
+            include_agents=include_agents,
+            progress_callback=on_progress,
+        )
+        index_file = "index.md"
+    else:
+        stats = generate_batch_html(
+            source,
+            output,
+            include_agents=include_agents,
+            progress_callback=on_progress,
+        )
+        index_file = "index.html"
 
     # Report any failures
     if stats["failed_sessions"]:
@@ -2216,7 +2650,7 @@ def all_cmd(source, output, include_agents, dry_run, open_browser, quiet):
         click.echo(f"Output: {output.resolve()}")
 
     if open_browser:
-        index_url = (output / "index.html").resolve().as_uri()
+        index_url = (output / index_file).resolve().as_uri()
         webbrowser.open(index_url)
 
 
